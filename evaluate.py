@@ -12,9 +12,11 @@ where the model supports them, and otherwise given in the prompt.
     uv run evaluate.py -f models.txt         evaluate every model listed in a file
     uv run evaluate.py MODEL --force         discard a model's results and re-evaluate it
     uv run evaluate.py                       print the leaderboard
+    uv run evaluate.py --zdr MODEL ...       the same, on zero data retention endpoints only
 
 Results are saved per model in results/, one JSON line per question, so an
-interrupted run picks up where it left off.
+interrupted run picks up where it left off. Results from --zdr go in results-zdr/
+instead.
 """
 
 import argparse
@@ -35,6 +37,7 @@ from tqdm import tqdm
 ROOT = Path(__file__).resolve().parent
 QUESTIONS_FILE = ROOT / "questions.json"
 RESULTS_DIR = ROOT / "results"
+ZDR_RESULTS_DIR = ROOT / "results-zdr"
 OPENROUTER_URL = "https://openrouter.ai/api"
 DECISIONS_PATH = "/alpha/decisions"
 CHAT_PATH = "/v1/chat/completions"
@@ -87,10 +90,12 @@ class Route(NamedTuple):
     """How a model is asked: "decisions" or "chat". For a chat model that can reason,
     the reasoning parameter that turns it off or down, if it has one, and whether the
     model supports
-    structured outputs; if it doesn't, the schema goes in the prompt."""
+    structured outputs; if it doesn't, the schema goes in the prompt. zdr restricts
+    routing to zero data retention endpoints."""
     api: str
     reasoning: dict | None = None
     structured: bool = True
+    zdr: bool = False
 
 
 def make_client() -> httpx.Client:
@@ -102,23 +107,42 @@ def make_client() -> httpx.Client:
                         headers={"Authorization": f"Bearer {api_key}"})
 
 
-def model_routes(client: httpx.Client, models: list[str]) -> dict[str, Route]:
+def model_routes(client: httpx.Client, models: list[str],
+                 zdr: bool = False) -> dict[str, Route]:
     """Map each model id to how it's asked: through the Decisions API for decision
-    models, through chat completions for text models. Exits on any other id."""
+    models, through chat completions for text models. Exits on any other id. With zdr,
+    models with no zero data retention endpoint are left out, with a note on stderr."""
     def listed(**params) -> dict[str, dict]:
         resp = client.get("/v1/models", params=params)
         return {m["id"]: m for m in resp.raise_for_status().json()["data"]}
 
     decision_models, text_models = listed(output_modalities="decisions"), listed()
+    # Each model with a ZDR endpoint -> the parameters its ZDR endpoints support. The
+    # list includes Safety Retention endpoints, which zdr routes to unless the
+    # account's privacy settings exclude them.
+    zdr_params: dict[str, set[str]] = {}
+    if zdr:
+        resp = client.get("/v1/endpoints/zdr")
+        for endpoint in resp.raise_for_status().json()["data"]:
+            zdr_params.setdefault(endpoint["model_id"], set()).update(
+                endpoint.get("supported_parameters") or [])
     routes, problems = {}, []
     for model in models:
+        if zdr and model not in zdr_params and (model in decision_models
+                                                or model in text_models):
+            print(f"{model}: no zero data retention endpoint, skipping", file=sys.stderr)
+            continue
         if model in decision_models:
             routes[model] = Route("decisions")
             continue
         info = text_models.get(model)
         # Models that can't reason have no "reasoning" field.
         reasoning = (info or {}).get("reasoning")
-        structured = "structured_outputs" in (info or {}).get("supported_parameters", [])
+        # With zdr, only the ZDR endpoints' parameters count: require_parameters can't
+        # route anywhere else.
+        params = (zdr_params.get(model, ()) if zdr
+                  else (info or {}).get("supported_parameters", []))
+        structured = "structured_outputs" in params
         if info is None:
             problems.append(f"{model}: not a decision or text model this OpenRouter key "
                             "can use (the list is filtered by the account's settings)")
@@ -134,7 +158,7 @@ def model_routes(client: httpx.Client, models: list[str]) -> dict[str, Route]:
                                   structured)
     if problems:
         sys.exit("\n".join(problems))
-    return routes
+    return {model: route._replace(zdr=zdr) for model, route in routes.items()}
 
 
 def request(route: Route, model: str, question: dict) -> tuple[str, dict]:
@@ -152,9 +176,14 @@ def request(route: Route, model: str, question: dict) -> tuple[str, dict]:
         # that can't leaves no provider to route to.
         if route.reasoning:
             body["reasoning"] = route.reasoning
+        if route.zdr:
+            body["provider"]["zdr"] = True
         return CHAT_PATH, body
-    return DECISIONS_PATH, {"model": model, "state": {"text": question["title"]},
-                            "questions": {"resolved_yes": QUESTION}}
+    body = {"model": model, "state": {"text": question["title"]},
+            "questions": {"resolved_yes": QUESTION}}
+    if route.zdr:
+        body["provider"] = {"zdr": True}
+    return DECISIONS_PATH, body
 
 
 def probability(api: str, data: dict) -> float | None:
@@ -200,8 +229,12 @@ def forecast(client: httpx.Client, model: str, route: Route, question: dict) -> 
             "error": error}
 
 
-def results_path(model: str) -> Path:
-    return RESULTS_DIR / (model.replace("/", "__") + ".jsonl")
+def results_dir(zdr: bool) -> Path:
+    return ZDR_RESULTS_DIR if zdr else RESULTS_DIR
+
+
+def results_path(model: str, zdr: bool = False) -> Path:
+    return results_dir(zdr) / (model.replace("/", "__") + ".jsonl")
 
 
 def load_results(path: Path) -> dict[int, dict]:
@@ -217,7 +250,7 @@ def load_results(path: Path) -> dict[int, dict]:
 
 def evaluate_model(client: httpx.Client, model: str, route: Route, questions: list[dict],
                    concurrency: int, force: bool) -> None:
-    path = results_path(model)
+    path = results_path(model, route.zdr)
     if force:
         path.unlink(missing_ok=True)
     done = load_results(path)
@@ -226,7 +259,7 @@ def evaluate_model(client: httpx.Client, model: str, route: Route, questions: li
         print(f"{model}: already evaluated, skipping (use --force to redo)", file=sys.stderr)
         return
 
-    RESULTS_DIR.mkdir(exist_ok=True)
+    path.parent.mkdir(exist_ok=True)
     failed, cost = 0, 0.0
     with (ThreadPoolExecutor(concurrency) as pool, path.open("a", encoding="utf-8") as f,
           tqdm(total=len(todo), desc=model, unit="q") as bar):
@@ -254,10 +287,11 @@ def load_questions() -> list[dict]:
     return json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))["questions"]
 
 
-def all_results() -> dict[str, dict[int, dict]]:
-    """Map model id -> its results, for every model with results saved."""
+def all_results(zdr: bool = False) -> dict[str, dict[int, dict]]:
+    """Map model id -> its results, for every model with results saved (in results-zdr/
+    with zdr)."""
     models = {}
-    for path in sorted(RESULTS_DIR.glob("*.jsonl")):
+    for path in sorted(results_dir(zdr).glob("*.jsonl")):
         results = load_results(path)
         if results:
             models[path.stem.replace("__", "/")] = results
@@ -310,9 +344,9 @@ def accuracy(results: dict[int, dict], questions: list[dict]) -> float:
     return total / len(questions)
 
 
-def leaderboard(questions: list[dict]) -> None:
+def leaderboard(questions: list[dict], zdr: bool = False) -> None:
     rows = []
-    for model, results in all_results().items():
+    for model, results in all_results(zdr).items():
         mean, missing = score(results, questions)
         rows.append((mean, model, missing, results_api(results)))
     baseline = "(always 50%)"
@@ -323,7 +357,10 @@ def leaderboard(questions: list[dict]) -> None:
           "(ln of probability given to the actual outcome; higher is better, 0 is perfect).")
     print("Questions with no answer (request kept failing) are scored as 50%.")
     print("api: decisions = a decision model's answer from the Decisions API; "
-          "chat = a probability a text model stated in JSON.\n")
+          "chat = a probability a text model stated in JSON.")
+    if zdr:
+        print("Zero data retention endpoints only (results-zdr/).")
+    print()
     print(f"{'rank':>4}  {'log score':>9}  {'missing':>7}  {'api':<9}  model")
     rank = 0
     for mean, model, missing, api in rows:
@@ -346,6 +383,9 @@ def main() -> None:
                         help="discard existing results for the given models and re-evaluate")
     parser.add_argument("-j", "--concurrency", type=int, default=8,
                         help="parallel requests per model (default 8)")
+    parser.add_argument("--zdr", action="store_true",
+                        help="route only to zero data retention endpoints, skipping models "
+                             "without one, and keep the results in results-zdr/")
     args = parser.parse_args()
 
     models = list(args.models)
@@ -359,15 +399,14 @@ def main() -> None:
 
     if models:
         client = make_client()
-        routes = model_routes(client, models)
-        for model in models:
+        routes = model_routes(client, models, args.zdr)
+        for model, route in routes.items():
             try:
-                evaluate_model(client, model, routes[model], questions, args.concurrency,
-                               args.force)
+                evaluate_model(client, model, route, questions, args.concurrency, args.force)
             except FatalError as e:
                 sys.exit(f"{model}: {e}")
 
-    leaderboard(questions)
+    leaderboard(questions, args.zdr)
 
 
 if __name__ == "__main__":

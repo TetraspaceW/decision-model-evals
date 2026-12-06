@@ -113,6 +113,27 @@ is on the public list. In a models file, put one id per line; `#` starts a comme
 A progress bar per model, showing failures and running cost, goes to stderr. The
 leaderboard is printed after every run.
 
+### Zero data retention
+
+```sh
+uv run evaluate.py --zdr -f models.txt   # evaluate on zero data retention endpoints only
+uv run evaluate.py --zdr                 # print the ZDR leaderboard
+uv run frontier.py --zdr                 # write frontier-zdr.html from the ZDR results
+uv run samples.py MODEL --zdr            # sample the requests --zdr sends
+```
+
+`--zdr` adds `"zdr": true` to every request's `provider` object, so OpenRouter
+routes it only to [zero data retention](https://openrouter.ai/docs/guides/features/zdr)
+endpoints, and keeps the results in `results-zdr/` instead of `results/`. A model's
+score and cost can differ between the two, since its ZDR endpoints may be different
+providers with different prices: OpenAI models, for instance, are served by Azure
+instead of OpenAI. Models with no endpoint in OpenRouter's
+[ZDR endpoint list](https://openrouter.ai/api/v1/endpoints/zdr) are skipped, with a
+note on stderr. For a text model, structured outputs are only used if one of its ZDR
+endpoints supports them. The list includes Safety Retention endpoints, which may keep
+prompts to prevent abuse. `zdr` routes to them too, unless your OpenRouter privacy
+settings exclude them.
+
 ### Inspecting raw requests and responses
 
 ```sh
@@ -138,8 +159,10 @@ This writes `frontier.html`, a standalone page that plots each model's score
 against the average cost per question that OpenRouter charged (`usage.cost` in its
 results). Models on the Pareto frontier are highlighted and joined by a step line.
 A model is on the frontier when no other model is at least as cheap and at least
-as good. Hover over a dot, or tab to it, for details. "Show table" lists every
-model. Free (`:free`) models take the cheap end of the frontier, so a checkbox
+as good. `--zdr` plots the results from `evaluate.py --zdr` instead, and writes
+`frontier-zdr.html` (see [Zero data retention](#zero-data-retention)). Hover over a
+dot, or tab to it, for details. "Show table" lists every model. Free (`:free`)
+models take the cheap end of the frontier, so a checkbox
 leaves them out and recomputes it. "Open weights only" does the same for models
 whose weights aren't published, going by `licences.json` (see [Files](#files)); the
 tooltip and the table show each model's licence. Below the chart is a checkbox for each model
@@ -204,6 +227,7 @@ past events as well as how well it forecasts.
   `decisions`), the model and provider that served it, token usage and cost, and a
   timestamp. Lines are written as answers arrive, so an interrupted run picks up
   where it left off. A rerun only retries questions that are missing or failed.
+- `results-zdr/`: the same, for results from `--zdr`.
 
 ## Errors
 

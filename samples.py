@@ -3,6 +3,7 @@
     uv run samples.py MODEL                  3 random questions
     uv run samples.py MODEL -n 10            10 random questions
     uv run samples.py MODEL --ids 1100 9939  specific questions, by Metaculus id
+    uv run samples.py MODEL --zdr            as evaluate.py --zdr sends them
 
 Each request is the same one evaluate.py sends, but is sent once with no retries,
 so errors are kept as they came back. Samples are written to samples/MODEL.json,
@@ -30,6 +31,9 @@ def main() -> None:
                         help="number of random questions to send (default 3)")
     parser.add_argument("--ids", type=int, nargs="+",
                         help="Metaculus ids of the questions to send, instead of random ones")
+    parser.add_argument("--zdr", action="store_true",
+                        help="route only to zero data retention endpoints, as "
+                             "evaluate.py --zdr does")
     args = parser.parse_args()
 
     questions = load_questions()
@@ -43,7 +47,10 @@ def main() -> None:
         chosen = random.sample(questions, min(args.n, len(questions)))
 
     client = make_client()
-    route = model_routes(client, [args.model])[args.model]
+    routes = model_routes(client, [args.model], args.zdr)
+    if args.model not in routes:
+        sys.exit(1)  # model_routes has said why
+    route = routes[args.model]
     samples = []
     for question in tqdm(chosen, desc=args.model, unit="q"):
         path, body = request(route, args.model, question)

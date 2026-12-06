@@ -171,7 +171,8 @@
           <p class="subtitle"><span id="metric-mean">Mean log score</span> on
             <span id="question-count"></span> resolved Metaculus questions
             (<span id="metric-better">higher</span> is better), against the average OpenRouter
-            cost per question. A model is on the Pareto frontier when no other model is both at least as cheap and at least
+            cost per question<span id="zdr-note" hidden>, with every request routed only to
+            zero data retention endpoints</span>. A model is on the Pareto frontier when no other model is both at least as cheap and at least
             as good. The solid frontier counts paid models only; the dotted one counts free
             models too.</p>
         </div>
@@ -220,6 +221,8 @@ const tableWrap = document.getElementById("table-wrap");
 const legendWithFree = document.getElementById("legend-with-free");
 const metricSelect = document.getElementById("metric");
 document.getElementById("question-count").textContent = data.questions;
+document.getElementById("zdr-note").hidden = !data.zdr;
+const ZDR_SUFFIX = data.zdr ? ", ZDR only" : "";
 
 const models = data.models.map(m => ({ ...m, perMillion: m.cost * 1e6, creator: m.model.split("/")[0] }));
 if (!models.some(m => m.cost === 0)) includeFree.closest("label").hidden = true;
@@ -295,8 +298,8 @@ function render() {
   // m.score is the chosen score, signed so that higher is better.
   for (const m of models) m.score = metric.sign * m[metricSelect.value];
   const baseline = metric.sign * data.baselines[metricSelect.value];
-  document.title = `Decision models: ${metric.name} against cost`;
-  document.getElementById("chart-title").textContent = `${metric.label} against cost`;
+  document.title = `Decision models: ${metric.name} against cost${ZDR_SUFFIX}`;
+  document.getElementById("chart-title").textContent = `${metric.label} against cost${ZDR_SUFFIX}`;
   document.getElementById("metric-mean").textContent = metric.mean;
   document.getElementById("metric-better").textContent = metric.better;
   document.getElementById("score-head").textContent = metric.label;
